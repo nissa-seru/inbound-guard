@@ -1,0 +1,30 @@
+{
+  "name": "inbound-guard-mcp",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Screen untrusted inbound messages, files, and conversation threads for prompt injection, data extraction, and social engineering via System-1 decision models, as an MCP server over stdio.",
+  "type": "module",
+  "bin": {
+    "inbound-guard-mcp": "./src/main.ts"
+  },
+  "files": [
+    "src",
+    "README.md"
+  ],
+  "engines": {
+    "bun": ">=1.4"
+  },
+  "scripts": {
+    "typecheck": "bun check --no-script --all -p tsconfig.json",
+    "test": "bun --no-env-file test --isolate --timeout 30000",
+    "check": "bun run typecheck && bun run test"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/server": "^2.4.0",
+    "zod": "^4"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.4",
+    "typescript": "^7"
+  }
+}
