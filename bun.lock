@@ -3,7 +3,7 @@
   "configVersion": 1,
   "workspaces": {
     "": {
-      "name": "inbound-guard-mcp",
+      "name": "inbound-guard",
       "dependencies": {
         "zod": "^4",
       },
