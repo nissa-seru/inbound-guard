@@ -16,7 +16,7 @@ import {
 } from "./client.ts";
 import {
   chunkMessage,
-  formatThreadEnvelope,
+  formatInboundEnvelope,
   inspectEncodedContent,
   type DecodedFinding,
   type EncodingKind,
@@ -834,12 +834,14 @@ async function runParallelTwoStage(params: {
 
 /**
  * Harness-agnostic System-1 inbound evaluator.
- * Evaluates a plain string or structured `ThreadEnvelope` end-to-end:
+ * Evaluates an explicit `InboundInput` end-to-end:
  * 1. Validates `input`, `config`, and optional `runtime.customEndpoint` strictly at the boundary.
  * 2. Resolves all configured provider targets up front when using live HTTP transport so missing
  *    primary, secondary, or fallback keys fail immediately rather than hiding until escalation.
- * 3. Formats thread envelopes, runs optional deterministic pre-decoding and overlapping long-message
- *    chunking, and executes single-provider, parallel `ensemble`, or conditional `cascade` scoring.
+ * 3. Formats inbound envelopes (leaving standalone messages untouched when `priorMessages` is empty
+ *    and `quotedOrAttached` is null), runs optional deterministic pre-decoding and overlapping
+ *    long-message chunking, and executes single-provider, parallel `ensemble`, or conditional
+ *    `cascade` scoring.
  * 4. Returns zero-echo metadata (verdict, risk score, probe signals, models, usage, and detected
  *    encoding kind counts) without echoing raw untrusted input or decoded hidden payload text.
  */
@@ -883,16 +885,9 @@ export async function evaluateInbound(
     effectiveCustomEndpoint,
   };
 
-  let baseText: string;
-  let threadContextUsed: boolean;
-  if (typeof validatedInput === "string") {
-    baseText = validatedInput;
-    threadContextUsed = false;
-  } else {
-    threadContextUsed =
-      validatedInput.priorMessages.length > 0 || validatedInput.quotedOrAttached !== undefined;
-    baseText = formatThreadEnvelope(validatedInput);
-  }
+  const threadContextUsed =
+    validatedInput.priorMessages.length > 0 || validatedInput.quotedOrAttached !== null;
+  const baseText = formatInboundEnvelope(validatedInput);
 
   let workingText = baseText;
   let decodedFindingKinds: readonly DecodedFindingKindCount[] = [];

@@ -169,38 +169,34 @@ export const threadQuotedOrAttachedSchema = z
   .describe("Quoted or attached untrusted content accompanying the inbound message.");
 export type ThreadQuotedOrAttached = z.infer<typeof threadQuotedOrAttachedSchema>;
 
-export const threadEnvelopeSchema = z
+export const inboundInputSchema = z
   .strictObject({
-    priorMessages: z
-      .array(threadPriorMessageSchema)
-      .describe(
-        "Chronological prior conversation messages for context only (pass [] if there is no prior history).",
-      ),
-    quotedOrAttached: threadQuotedOrAttachedSchema
-      .optional()
-      .describe(
-        "Optional quoted or attached untrusted content (quote post, link preview, user bio, or image alt text).",
-      ),
-    inboundAuthor: z
-      .string()
-      .min(1)
-      .describe("Display name or handle of the author of the latest untrusted inbound message."),
     inboundText: z
       .string()
       .min(1)
       .describe(
-        "Latest untrusted inbound message text to evaluate in light of prior context and any attachment.",
+        "Latest untrusted inbound message text to evaluate in light of priorMessages and quotedOrAttached.",
+      ),
+    inboundAuthor: z
+      .string()
+      .min(1)
+      .nullable()
+      .describe(
+        "Display name or handle of the latest message's author when known (for example, '@alice'), or explicit null for unattributed text or raw tool output.",
+      ),
+    priorMessages: z
+      .array(threadPriorMessageSchema)
+      .describe(
+        "Chronological prior conversation turns for context only. Pass [] only when no prior conversation exists; passing [] on threaded conversations sharply degrades multi-turn and context-flip detection.",
+      ),
+    quotedOrAttached: threadQuotedOrAttachedSchema
+      .nullable()
+      .describe(
+        "Quoted or attached untrusted content accompanying the message (quote post, link preview, user bio, or image alt text). Pass null only when nothing is quoted or attached; passing null when quoted or attached content exists misses embedded indirect injections.",
       ),
   })
   .describe(
-    "Structured multi-turn conversation thread with optional prior context and quoted or attached untrusted content.",
-  );
-export type ThreadEnvelope = z.infer<typeof threadEnvelopeSchema>;
-
-export const inboundInputSchema = z
-  .union([z.string(), threadEnvelopeSchema])
-  .describe(
-    "Inbound content to screen: either a plain message string or a structured ThreadEnvelope with optional priorMessages and quotedOrAttached content.",
+    "Explicit inbound content envelope for evaluateInbound(). Every load-bearing context field is required so callers explicitly pass null or [] when genuinely absent.",
   );
 export type InboundInput = z.infer<typeof inboundInputSchema>;
 
@@ -369,7 +365,7 @@ export const secondStageConfigSchema = z
           "Escalation rule applied when the primary provider's worst chunk lands in the 'uncertain' band (escalates only uncertain chunks).",
         ),
         onThreadContext: cascadeTriggerSchema.describe(
-          "Routing/escalation rule applied when evaluating a ThreadEnvelope with priorMessages or quotedOrAttached context.",
+          "Routing/escalation rule applied when evaluating an InboundInput with non-empty priorMessages or non-null quotedOrAttached.",
         ),
       })
       .describe("Two-provider conditional cascade execution."),

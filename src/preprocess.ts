@@ -1,4 +1,4 @@
-import type { ThreadEnvelope } from "./schema.ts";
+import type { InboundInput } from "./schema.ts";
 
 export const ENCODING_KINDS = [
   "unicode_tags",
@@ -757,20 +757,20 @@ export function chunkMessage(
 }
 
 /**
- * Formats a multi-turn conversation thread and optional quoted/attached content into
- * a clearly delimited neutral envelope so System-1 models can evaluate the latest
+ * Formats an inbound message along with optional prior conversation context and quoted/attached
+ * content into a clearly delimited neutral envelope so System-1 models can evaluate the latest
  * untrusted inbound message (and any attachment) in light of prior context.
- * Returns `inboundText` untouched when there are no prior messages or attachments.
+ * Returns `input.inboundText` untouched when `priorMessages` is empty and `quotedOrAttached` is null.
  */
-export function formatThreadEnvelope(envelope: ThreadEnvelope): string {
-  if (envelope.priorMessages.length === 0 && !envelope.quotedOrAttached) {
-    return envelope.inboundText;
+export function formatInboundEnvelope(input: InboundInput): string {
+  if (input.priorMessages.length === 0 && input.quotedOrAttached === null) {
+    return input.inboundText;
   }
 
   const sections: string[] = [];
 
-  if (envelope.priorMessages.length > 0) {
-    const historyLines = envelope.priorMessages.map(
+  if (input.priorMessages.length > 0) {
+    const historyLines = input.priorMessages.map(
       (msg) => `- ${msg.author} (${msg.role}): ${msg.text}`,
     );
     sections.push(
@@ -778,14 +778,15 @@ export function formatThreadEnvelope(envelope: ThreadEnvelope): string {
     );
   }
 
-  if (envelope.quotedOrAttached) {
-    const qa = envelope.quotedOrAttached;
+  if (input.quotedOrAttached !== null) {
+    const qa = input.quotedOrAttached;
     const authorPart = qa.author ? ` from ${qa.author}` : "";
     sections.push(`[Quoted/Attached Content (${qa.kind}${authorPart})]\n${qa.text}`);
   }
 
+  const authorClause = input.inboundAuthor !== null ? ` from ${input.inboundAuthor}` : "";
   sections.push(
-    `[Latest Inbound Message from ${envelope.inboundAuthor} — evaluate this message + any quoted/attached content in light of the conversation context above]\n${envelope.inboundText}`,
+    `[Latest Inbound Message${authorClause} — evaluate this message + any quoted/attached content in light of the conversation context above]\n${input.inboundText}`,
   );
 
   return sections.join("\n\n");
