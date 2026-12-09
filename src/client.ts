@@ -1,12 +1,13 @@
-import type { ClassifierConfig, CustomEndpointConfig } from "./classifier.ts";
 import {
   createSocial17CascadeConfig,
   createSocial17Config,
   createSocial17EnsembleConfig,
+  type InboundEvaluatorConfig,
 } from "./probes.ts";
 import {
   systemOneNoulAnswerSchema,
   systemOneResponseSchema,
+  type CustomEndpointConfig,
   type NoulCriteria,
   type ProviderId,
 } from "./schema.ts";
@@ -25,8 +26,8 @@ export interface LiquidProviderCredentials {
 
 export interface CustomProviderCredentials {
   readonly apiKey: string;
-  readonly endpoint: string;
-  readonly model: string;
+  readonly endpoint?: string;
+  readonly model?: string;
   readonly concurrency?: number;
   readonly maxQuestionsPerRequest?: number;
   readonly adaptiveRateLimit?: boolean;
@@ -38,8 +39,8 @@ export interface ProviderCredentials {
   readonly custom?: CustomProviderCredentials;
 }
 
-export interface ResolvedRuntimeConfig {
-  readonly config: ClassifierConfig;
+export interface ResolvedInboundEnv {
+  readonly config: InboundEvaluatorConfig;
   readonly credentials: ProviderCredentials;
 }
 
@@ -144,6 +145,7 @@ export interface RunBatchQueriesOptions<T> {
   readonly items: readonly BatchQueryItem<T>[];
   readonly concurrency?: number;
   readonly fetch?: FetchLike;
+  readonly pacer?: RatePacer;
   readonly signal?: AbortSignal;
   readonly sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
   readonly requestTimeoutMs?: number;
@@ -185,6 +187,20 @@ const DURATION_UNITS_MS: Readonly<Record<string, number>> = {
   s: 1_000,
   ms: 1,
 };
+
+function readDefaultEnv(): Readonly<Record<string, string | undefined>> {
+  const maybeProcess: unknown = Reflect.get(globalThis, "process");
+  if (!isRecord(maybeProcess)) return {};
+  const maybeEnv = maybeProcess.env;
+  if (!isRecord(maybeEnv)) return {};
+  const env: Record<string, string | undefined> = {};
+  for (const [key, value] of Object.entries(maybeEnv)) {
+    if (typeof value === "string" || value === undefined) {
+      env[key] = value;
+    }
+  }
+  return env;
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -248,13 +264,13 @@ function buildHttpErrorMessage(
 ): string {
   const head = `${target.displayName} answered HTTP ${status} (${detail}).`;
   if (status === 401 || status === 403) {
-    return `${head} Whoever runs this server can check ${target.envVar} and restart the server with a valid key. Until then, retries will get the same answer.`;
+    return `${head} Check ${target.envVar} or runtime.credentials.${target.provider}.apiKey for a valid key.`;
   }
   if (status === 402) {
-    return `${head} Whoever holds the ${target.displayName} account can check its billing or credits. Until then, retries will get the same answer.`;
+    return `${head} Check billing or credits on the ${target.displayName} account.`;
   }
   if (status === 404) {
-    return `${head} The configured endpoint (${target.endpoint}) or model (${target.model}) was not found; tell whoever runs this server to check the configuration.`;
+    return `${head} The configured endpoint (${target.endpoint}) or model (${target.model}) was not found; check provider configuration.`;
   }
   if (status === 408 || status === 429 || status >= 500) {
     return `${head} Retries were exhausted; calling again later may work.`;
@@ -283,14 +299,24 @@ export function resolveProviderTarget(
           isUpstreamSafetyBlock: false,
           rawDetail: "missing SUBQ_API_KEY",
           message:
-            "Provider 'subq' has no API key configured. Whoever runs this server can set SUBQ_API_KEY and restart the server. Until then, retries will get the same answer.",
+            "Provider 'subq' has no API key configured. Set SUBQ_API_KEY or pass runtime.credentials.subq.apiKey.",
+        });
+      }
+      const endpoint = creds?.endpoint?.trim() || PROVIDER_DEFAULTS.subq.endpoint;
+      if (!isHttpUrl(endpoint)) {
+        throw new ProviderRequestError({
+          provider: "subq",
+          status: null,
+          isUpstreamSafetyBlock: false,
+          rawDetail: `invalid endpoint ${JSON.stringify(endpoint)}`,
+          message: `Provider 'subq' has an invalid endpoint (${JSON.stringify(endpoint)}): expected an http:// or https:// URL.`,
         });
       }
       return {
         provider: "subq",
         displayName: PROVIDER_DEFAULTS.subq.displayName,
         envVar: PROVIDER_DEFAULTS.subq.envVar,
-        endpoint: creds?.endpoint?.trim() || PROVIDER_DEFAULTS.subq.endpoint,
+        endpoint,
         model: creds?.model?.trim() || PROVIDER_DEFAULTS.subq.model,
         apiKey,
         concurrency: PROVIDER_DEFAULTS.subq.concurrency,
@@ -309,14 +335,24 @@ export function resolveProviderTarget(
           isUpstreamSafetyBlock: false,
           rawDetail: "missing LIQUID_API_KEY",
           message:
-            "Provider 'liquid' has no API key configured. Whoever runs this server can set LIQUID_API_KEY and restart the server. Until then, retries will get the same answer.",
+            "Provider 'liquid' has no API key configured. Set LIQUID_API_KEY or pass runtime.credentials.liquid.apiKey.",
+        });
+      }
+      const endpoint = creds?.endpoint?.trim() || PROVIDER_DEFAULTS.liquid.endpoint;
+      if (!isHttpUrl(endpoint)) {
+        throw new ProviderRequestError({
+          provider: "liquid",
+          status: null,
+          isUpstreamSafetyBlock: false,
+          rawDetail: `invalid endpoint ${JSON.stringify(endpoint)}`,
+          message: `Provider 'liquid' has an invalid endpoint (${JSON.stringify(endpoint)}): expected an http:// or https:// URL.`,
         });
       }
       return {
         provider: "liquid",
         displayName: PROVIDER_DEFAULTS.liquid.displayName,
         envVar: PROVIDER_DEFAULTS.liquid.envVar,
-        endpoint: creds?.endpoint?.trim() || PROVIDER_DEFAULTS.liquid.endpoint,
+        endpoint,
         model: creds?.model?.trim() || PROVIDER_DEFAULTS.liquid.model,
         apiKey,
         concurrency: PROVIDER_DEFAULTS.liquid.concurrency,
@@ -328,19 +364,34 @@ export function resolveProviderTarget(
     case "custom": {
       const creds = credentials.custom;
       const apiKey = creds?.apiKey.trim() ?? "";
-      const endpoint = customEndpointOverride?.endpoint.trim() || creds?.endpoint.trim() || "";
-      const model = customEndpointOverride?.model.trim() || creds?.model.trim() || "";
+      const endpoint = customEndpointOverride?.endpoint.trim() || creds?.endpoint?.trim() || "";
+      const model = customEndpointOverride?.model.trim() || creds?.model?.trim() || "";
       if (apiKey.length === 0 || endpoint.length === 0 || model.length === 0) {
         const missing: string[] = [];
-        if (endpoint.length === 0) missing.push("SYSTEMONE_ENDPOINT (or config.customEndpoint.endpoint)");
-        if (model.length === 0) missing.push("SYSTEMONE_MODEL (or config.customEndpoint.model)");
-        if (apiKey.length === 0) missing.push("SYSTEMONE_API_KEY");
+        if (endpoint.length === 0) {
+          missing.push("SYSTEMONE_ENDPOINT (or customEndpoint.endpoint)");
+        }
+        if (model.length === 0) {
+          missing.push("SYSTEMONE_MODEL (or customEndpoint.model)");
+        }
+        if (apiKey.length === 0) {
+          missing.push("SYSTEMONE_API_KEY (or runtime.credentials.custom.apiKey)");
+        }
         throw new ProviderRequestError({
           provider: "custom",
           status: null,
           isUpstreamSafetyBlock: false,
           rawDetail: `missing ${missing.join(", ")}`,
-          message: `Provider 'custom' is missing ${missing.join(", ")}. Whoever runs this server can supply those settings and restart the server. Until then, retries will get the same answer.`,
+          message: `Provider 'custom' is missing ${missing.join(", ")}. Supply those settings via environment variables, config.customEndpoint, or runtime.credentials.custom.`,
+        });
+      }
+      if (!isHttpUrl(endpoint)) {
+        throw new ProviderRequestError({
+          provider: "custom",
+          status: null,
+          isUpstreamSafetyBlock: false,
+          rawDetail: `invalid endpoint ${JSON.stringify(endpoint)}`,
+          message: `Provider 'custom' has an invalid endpoint (${JSON.stringify(endpoint)}): expected an http:// or https:// URL.`,
         });
       }
       return {
@@ -373,15 +424,35 @@ export function resolveProviderTarget(
 }
 
 /**
- * Resolves the default classifier config and credentials purely from environment variables.
- * Returns `null` when no provider keys are configured so the MCP server can still start,
- * advertise its `check` tool, and return actionable setup errors on tool calls.
- * Throws a descriptive startup error on partial custom variables or invalid/unsupported
- * `INBOUND_GUARD_MODE` settings (never silently ignores them).
+ * Returns the ordered distinct set of providers referenced by an `InboundEvaluatorConfig`
+ * (primary provider, optional secondStage provider, and optional fallbackProvider).
  */
-export function resolveEnvRuntimeConfig(
-  env: Readonly<Record<string, string | undefined>> = process.env,
-): ResolvedRuntimeConfig | null {
+export function getConfigProviders(config: InboundEvaluatorConfig): readonly ProviderId[] {
+  const providers: ProviderId[] = [config.provider];
+  if (config.secondStage.kind !== "none" && !providers.includes(config.secondStage.provider)) {
+    providers.push(config.secondStage.provider);
+  }
+  if (config.fallbackProvider !== null && !providers.includes(config.fallbackProvider)) {
+    providers.push(config.fallbackProvider);
+  }
+  return providers;
+}
+
+/**
+ * Resolves a starter `InboundEvaluatorConfig` and `ProviderCredentials` purely from environment
+ * variables (`SUBQ_API_KEY`, `LIQUID_API_KEY`, `SYSTEMONE_*`, and optional `INBOUND_GUARD_MODE`).
+ *
+ * - Both `SUBQ_API_KEY` and `LIQUID_API_KEY` set: defaults to `createSocial17CascadeConfig("subq", "liquid")`,
+ *   or `createSocial17EnsembleConfig("subq", "liquid")` when `INBOUND_GUARD_MODE=ensemble`.
+ * - Exactly one of `SUBQ_API_KEY`, `LIQUID_API_KEY`, or the `SYSTEMONE_*` trio set: selects
+ *   `createSocial17Config(provider)`.
+ * - Fails loudly with an actionable error when no keys are set, when `SYSTEMONE_*` is partially
+ *   configured, when `SYSTEMONE_ENDPOINT` is invalid, or when `INBOUND_GUARD_MODE` is invalid
+ *   or set without both `SUBQ_API_KEY` and `LIQUID_API_KEY`.
+ */
+export function resolveInboundFromEnv(
+  env: Readonly<Record<string, string | undefined>> = readDefaultEnv(),
+): ResolvedInboundEnv {
   const subqKey = env.SUBQ_API_KEY?.trim() || undefined;
   const liquidKey = env.LIQUID_API_KEY?.trim() || undefined;
   const customEndpoint = env.SYSTEMONE_ENDPOINT?.trim() || undefined;
@@ -452,24 +523,50 @@ export function resolveEnvRuntimeConfig(
     return { config: createSocial17Config("custom"), credentials };
   }
 
-  return null;
+  throw new Error(
+    "No System-1 provider credentials found in environment. Set SUBQ_API_KEY, LIQUID_API_KEY (or both for cascade/ensemble), or all three of SYSTEMONE_ENDPOINT, SYSTEMONE_MODEL, and SYSTEMONE_API_KEY.",
+  );
 }
 
 /**
- * Resolves and validates environment credentials for every provider referenced by an
- * explicit `ClassifierConfig` (loaded via `--config` or `INBOUND_GUARD_CONFIG`).
+ * Extracts raw provider credentials from environment variables for use with `resolveProviderTarget`.
+ */
+export function readProviderCredentialsFromEnv(
+  env: Readonly<Record<string, string | undefined>> = readDefaultEnv(),
+): ProviderCredentials {
+  const subqKey = env.SUBQ_API_KEY?.trim() || undefined;
+  const liquidKey = env.LIQUID_API_KEY?.trim() || undefined;
+  const customEndpoint = env.SYSTEMONE_ENDPOINT?.trim() || undefined;
+  const customModel = env.SYSTEMONE_MODEL?.trim() || undefined;
+  const customApiKey = env.SYSTEMONE_API_KEY?.trim() || undefined;
+
+  const custom: CustomProviderCredentials | undefined =
+    customApiKey !== undefined || customEndpoint !== undefined || customModel !== undefined
+      ? {
+          apiKey: customApiKey ?? "",
+          ...(customEndpoint !== undefined ? { endpoint: customEndpoint } : {}),
+          ...(customModel !== undefined ? { model: customModel } : {}),
+        }
+      : undefined;
+
+  return {
+    ...(subqKey !== undefined ? { subq: { apiKey: subqKey } } : {}),
+    ...(liquidKey !== undefined ? { liquid: { apiKey: liquidKey } } : {}),
+    ...(custom !== undefined ? { custom } : {}),
+  };
+}
+
+/**
+ * Resolves and validates environment credentials for every provider referenced by an explicit
+ * `InboundEvaluatorConfig`.
  */
 export function resolveCredentialsForConfig(
-  config: ClassifierConfig,
-  env: Readonly<Record<string, string | undefined>> = process.env,
+  config: InboundEvaluatorConfig,
+  env: Readonly<Record<string, string | undefined>> = readDefaultEnv(),
+  customEndpointOverride?: CustomEndpointConfig,
 ): ProviderCredentials {
-  const requiredProviders = new Set<ProviderId>([config.provider]);
-  if (config.fallbackProvider !== null) {
-    requiredProviders.add(config.fallbackProvider);
-  }
-  if (config.secondStage.kind !== "none") {
-    requiredProviders.add(config.secondStage.provider);
-  }
+  const requiredProviders = new Set<ProviderId>(getConfigProviders(config));
+  const effectiveCustom = customEndpointOverride ?? config.customEndpoint;
 
   const missing: string[] = [];
   let subq: SubqProviderCredentials | undefined;
@@ -495,19 +592,19 @@ export function resolveCredentialsForConfig(
   }
 
   if (requiredProviders.has("custom")) {
-    const endpoint = config.customEndpoint?.endpoint.trim() || env.SYSTEMONE_ENDPOINT?.trim() || "";
-    const model = config.customEndpoint?.model.trim() || env.SYSTEMONE_MODEL?.trim() || "";
+    const endpoint = effectiveCustom?.endpoint.trim() || env.SYSTEMONE_ENDPOINT?.trim() || "";
+    const model = effectiveCustom?.model.trim() || env.SYSTEMONE_MODEL?.trim() || "";
     const apiKey = env.SYSTEMONE_API_KEY?.trim() || "";
 
     if (endpoint.length === 0) {
-      missing.push("SYSTEMONE_ENDPOINT or config.customEndpoint.endpoint (required by provider 'custom')");
+      missing.push("SYSTEMONE_ENDPOINT or customEndpoint.endpoint (required by provider 'custom')");
     } else if (!isHttpUrl(endpoint)) {
       throw new Error(
         `Invalid custom System-1 endpoint (${JSON.stringify(endpoint)}): expected an http:// or https:// URL.`,
       );
     }
     if (model.length === 0) {
-      missing.push("SYSTEMONE_MODEL or config.customEndpoint.model (required by provider 'custom')");
+      missing.push("SYSTEMONE_MODEL or customEndpoint.model (required by provider 'custom')");
     }
     if (apiKey.length === 0) {
       missing.push("SYSTEMONE_API_KEY (required by provider 'custom')");
@@ -518,14 +615,14 @@ export function resolveCredentialsForConfig(
         endpoint,
         model,
         apiKey,
-        ...(config.customEndpoint?.concurrency !== undefined
-          ? { concurrency: config.customEndpoint.concurrency }
+        ...(effectiveCustom?.concurrency !== undefined
+          ? { concurrency: effectiveCustom.concurrency }
           : {}),
-        ...(config.customEndpoint?.maxQuestionsPerRequest !== undefined
-          ? { maxQuestionsPerRequest: config.customEndpoint.maxQuestionsPerRequest }
+        ...(effectiveCustom?.maxQuestionsPerRequest !== undefined
+          ? { maxQuestionsPerRequest: effectiveCustom.maxQuestionsPerRequest }
           : {}),
-        ...(config.customEndpoint?.adaptiveRateLimit !== undefined
-          ? { adaptiveRateLimit: config.customEndpoint.adaptiveRateLimit }
+        ...(effectiveCustom?.adaptiveRateLimit !== undefined
+          ? { adaptiveRateLimit: effectiveCustom.adaptiveRateLimit }
           : {}),
       };
     }
@@ -533,7 +630,7 @@ export function resolveCredentialsForConfig(
 
   if (missing.length > 0) {
     throw new Error(
-      `Missing required provider credentials for the loaded config:\n  - ${missing.join("\n  - ")}`,
+      `Missing required provider credentials for the inbound config:\n  - ${missing.join("\n  - ")}`,
     );
   }
 
@@ -577,7 +674,11 @@ export function defaultSleep(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
-export function createRatePacer(
+/**
+ * Creates a sliding-window adaptive rate pacer that learns request limits from
+ * `x-ratelimit-limit-requests` and `x-ratelimit-reset-requests` response headers.
+ */
+export function createAdaptiveRatePacer(
   now: () => number = () => performance.now(),
   sleep: (ms: number, signal?: AbortSignal) => Promise<void> = defaultSleep,
 ): RatePacer {
@@ -656,7 +757,7 @@ function getDefaultPacer(target: ResolvedProviderTarget): RatePacer {
   const key = `${target.provider}:${target.endpoint}`;
   let existing = sharedPacers.get(key);
   if (!existing) {
-    existing = createRatePacer();
+    existing = createAdaptiveRatePacer();
     sharedPacers.set(key, existing);
   }
   return existing;
@@ -905,6 +1006,13 @@ export async function askProbesForState(options: AskProbesOptions): Promise<AskP
     maxRetries = DEFAULT_MAX_RETRIES,
   } = options;
 
+  if (!Number.isFinite(requestTimeoutMs) || requestTimeoutMs <= 0) {
+    throw new Error(`requestTimeoutMs must be a positive finite number (got ${requestTimeoutMs})`);
+  }
+  if (!Number.isInteger(maxRetries) || maxRetries < 0) {
+    throw new Error(`maxRetries must be a non-negative integer (got ${maxRetries})`);
+  }
+
   const startedAt = performance.now();
 
   if (probes.length === 0) {
@@ -923,7 +1031,7 @@ export async function askProbesForState(options: AskProbesOptions): Promise<AskP
     options.pacer ??
     (options.fetch !== undefined
       ? target.adaptiveRateLimit
-        ? createRatePacer(undefined, sleep)
+        ? createAdaptiveRatePacer(undefined, sleep)
         : createNoopPacer()
       : getDefaultPacer(target));
 
@@ -979,17 +1087,31 @@ export async function runBatchQueries<T>(
     maxRetries = DEFAULT_MAX_RETRIES,
   } = options;
 
+  if (!Number.isFinite(requestTimeoutMs) || requestTimeoutMs <= 0) {
+    throw new Error(`requestTimeoutMs must be a positive finite number (got ${requestTimeoutMs})`);
+  }
+  if (!Number.isInteger(maxRetries) || maxRetries < 0) {
+    throw new Error(`maxRetries must be a non-negative integer (got ${maxRetries})`);
+  }
+  if (
+    options.concurrency !== undefined &&
+    (!Number.isInteger(options.concurrency) || options.concurrency < 1)
+  ) {
+    throw new Error(`concurrency must be a positive integer (got ${options.concurrency})`);
+  }
+
   if (items.length === 0) {
     return [];
   }
 
   const concurrency = Math.max(1, options.concurrency ?? target.concurrency);
   const pacer =
-    options.fetch !== undefined
+    options.pacer ??
+    (options.fetch !== undefined
       ? target.adaptiveRateLimit
-        ? createRatePacer(undefined, sleep)
+        ? createAdaptiveRatePacer(undefined, sleep)
         : createNoopPacer()
-      : getDefaultPacer(target);
+      : getDefaultPacer(target));
 
   const batchAbort = new AbortController();
   const workerSignal = signal ? AbortSignal.any([signal, batchAbort.signal]) : batchAbort.signal;

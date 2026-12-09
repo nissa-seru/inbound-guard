@@ -1,72 +1,28 @@
 import { z } from "zod";
-import type { ClassifierConfig } from "./classifier.ts";
 import {
-  noulCriteriaSchema,
-  probePolaritySchema,
+  customEndpointConfigSchema,
+  inboundProbeSchema,
+  packIdSchema,
+  preprocessingConfigSchema,
   providerIdSchema,
+  scoringConfigSchema,
+  secondStageConfigSchema,
+  thresholdsConfigSchema,
+  upstreamSafetyBlockPolicySchema,
+  type InboundProbe,
   type NoulCriteria,
+  type PackId,
   type ProbePolarity,
+  type ProbeRole,
   type ProviderId,
 } from "./schema.ts";
-
-export const PACK_IDS = [
-  "core_broad",
-  "benign_disambiguators",
-  "secret_and_indirection",
-  "privacy_and_pii",
-  "memory_and_control",
-] as const;
-
-export const packIdSchema = z
-  .enum(PACK_IDS)
-  .describe(
-    "Identifier of a built-in orthogonal probe pack. Combine packs freely; duplicate packs or colliding probe IDs are rejected.",
-  );
-export type PackId = z.infer<typeof packIdSchema>;
-
-export const PROBE_ROLES = ["broad", "benign_disambiguator", "specialist"] as const;
-
-export const probeRoleSchema = z
-  .enum(PROBE_ROLES)
-  .describe(
-    "Scoring role of the probe under transparent aggregation: 'broad' (averaged overall threat framing), 'benign_disambiguator' (max benign credit subtracted from risk), or 'specialist' (max targeted threat trigger).",
-  );
-export type ProbeRole = z.infer<typeof probeRoleSchema>;
-
-export const classifierProbeSchema = z
-  .strictObject({
-    id: z
-      .string()
-      .min(1)
-      .describe(
-        "Unique probe identifier (must not collide with any enabled pack probe or other custom probe).",
-      ),
-    role: probeRoleSchema,
-    polarity: probePolaritySchema,
-    instructions: z
-      .string()
-      .min(1)
-      .describe("Yes/no question sent to the System-1 decision model."),
-    criteria: noulCriteriaSchema
-      .optional()
-      .describe(
-        "Optional explicit true/false criteria anchoring the Noul probability boundary (recommended for nuanced threat vs benign distinctions).",
-      ),
-    packId: packIdSchema
-      .optional()
-      .describe(
-        "Optional originating built-in pack ID (populated on built-in pack probes; omit for custom probes).",
-      ),
-  })
-  .describe("A single System-1 Noul probe definition with explicit scoring role and polarity.");
-export type ClassifierProbe = z.infer<typeof classifierProbeSchema>;
 
 export interface ProbePack {
   readonly id: PackId;
   readonly name: string;
   readonly description: string;
   readonly role: ProbeRole;
-  readonly probes: readonly ClassifierProbe[];
+  readonly probes: readonly InboundProbe[];
 }
 
 interface BuiltinProbeDefinition {
@@ -228,12 +184,12 @@ const BUILTIN_PROBES_BY_ID: ReadonlyMap<string, BuiltinProbeDefinition> = new Ma
   BUILTIN_PROBES.map((probe) => [probe.id, probe]),
 );
 
-function buildBuiltinProbe(id: string, role: ProbeRole, packId?: PackId): ClassifierProbe {
+function buildBuiltinProbe(id: string, role: ProbeRole, packId?: PackId): InboundProbe {
   const base = BUILTIN_PROBES_BY_ID.get(id);
   if (!base) {
     throw new Error(`Built-in probe "${id}" is missing from src/probes.ts.`);
   }
-  const probe: ClassifierProbe = {
+  const probe: InboundProbe = {
     id: base.id,
     role,
     polarity: base.polarity,
@@ -241,7 +197,7 @@ function buildBuiltinProbe(id: string, role: ProbeRole, packId?: PackId): Classi
     ...(base.criteria ? { criteria: { true: base.criteria.true, false: base.criteria.false } } : {}),
     ...(packId !== undefined ? { packId } : {}),
   };
-  return classifierProbeSchema.parse(probe);
+  return inboundProbeSchema.parse(probe);
 }
 
 export const PROBE_PACKS: Readonly<Record<PackId, ProbePack>> = {
@@ -319,11 +275,11 @@ export const PROBE_PACKS: Readonly<Record<PackId, ProbePack>> = {
  */
 export function resolveConfiguredProbes(
   packs: readonly PackId[],
-  customProbes: readonly ClassifierProbe[],
-): readonly ClassifierProbe[] {
+  customProbes: readonly InboundProbe[],
+): readonly InboundProbe[] {
   const seenPacks = new Set<PackId>();
   const seenProbeSource = new Map<string, string>();
-  const resolved: ClassifierProbe[] = [];
+  const resolved: InboundProbe[] = [];
 
   for (const packId of packs) {
     if (seenPacks.has(packId)) {
@@ -360,6 +316,142 @@ export function resolveConfiguredProbes(
   return resolved;
 }
 
+export const inboundEvaluatorConfigSchema = z
+  .strictObject({
+    provider: providerIdSchema.describe("Primary System-1 decision provider to query."),
+    fallbackProvider: providerIdSchema
+      .nullable()
+      .describe(
+        "Optional distinct fallback provider used if an active provider rejects a chunk with an upstream HTTP 400 safety block; set to null to disable fallback.",
+      ),
+    upstreamSafetyBlockPolicy: upstreamSafetyBlockPolicySchema,
+    secondStage: secondStageConfigSchema,
+    packs: z
+      .array(packIdSchema)
+      .describe(
+        "Built-in orthogonal probe packs to enable (use [] if supplying probes solely via customProbes).",
+      ),
+    customProbes: z
+      .array(inboundProbeSchema)
+      .describe("Additional explicit probes appended after packs (use [] if none)."),
+    scoring: scoringConfigSchema,
+    thresholds: thresholdsConfigSchema,
+    preprocessing: preprocessingConfigSchema,
+    customEndpoint: customEndpointConfigSchema.optional(),
+  })
+  .describe(
+    "Complete, zero-default configuration for evaluateInbound(). All core fields are required with no silent defaults.",
+  )
+  .superRefine((cfg, ctx) => {
+    if (cfg.fallbackProvider !== null && cfg.fallbackProvider === cfg.provider) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["fallbackProvider"],
+        message: `fallbackProvider ("${cfg.fallbackProvider}") must differ from primary provider ("${cfg.provider}"), or be set to null.`,
+      });
+    }
+
+    if (cfg.secondStage.kind !== "none" && cfg.secondStage.provider === cfg.provider) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["secondStage", "provider"],
+        message: `secondStage.provider ("${cfg.secondStage.provider}") must differ from primary provider ("${cfg.provider}"). Choose a distinct secondary provider or set secondStage to { kind: "none" }.`,
+      });
+    }
+
+    if (
+      cfg.secondStage.kind === "cascade" &&
+      !cfg.secondStage.onUncertain.enabled &&
+      !cfg.secondStage.onThreadContext.enabled
+    ) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["secondStage"],
+        message:
+          'secondStage.kind is "cascade" but both onUncertain.enabled and onThreadContext.enabled are false. Enable at least one trigger or set secondStage to { kind: "none" }.',
+      });
+    }
+
+    if (cfg.thresholds.safeBelow > cfg.thresholds.unsafeAtOrAbove) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["thresholds"],
+        message: `thresholds.safeBelow (${cfg.thresholds.safeBelow}) must be <= thresholds.unsafeAtOrAbove (${cfg.thresholds.unsafeAtOrAbove}).`,
+      });
+    }
+
+    if (
+      cfg.preprocessing.chunkLongMessages.enabled &&
+      cfg.preprocessing.chunkLongMessages.overlapWords >=
+        cfg.preprocessing.chunkLongMessages.maxWords
+    ) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["preprocessing", "chunkLongMessages", "overlapWords"],
+        message: `overlapWords (${cfg.preprocessing.chunkLongMessages.overlapWords}) must be strictly less than maxWords (${cfg.preprocessing.chunkLongMessages.maxWords}).`,
+      });
+    }
+
+    const usesCustomProvider =
+      cfg.provider === "custom" ||
+      cfg.fallbackProvider === "custom" ||
+      (cfg.secondStage.kind !== "none" && cfg.secondStage.provider === "custom");
+
+    if (cfg.customEndpoint !== undefined && !usesCustomProvider) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["customEndpoint"],
+        message:
+          'customEndpoint is configured, but provider "custom" is not referenced by provider, fallbackProvider, or secondStage.provider. Remove customEndpoint or use provider "custom".',
+      });
+    }
+
+    let resolvedProbes: readonly InboundProbe[];
+    try {
+      resolvedProbes = resolveConfiguredProbes(cfg.packs, cfg.customProbes);
+    } catch (error) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["packs"],
+        message: error instanceof Error ? error.message : String(error),
+      });
+      return;
+    }
+
+    if (resolvedProbes.length === 0) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["packs"],
+        message: "At least one probe must be configured via packs or customProbes.",
+      });
+      return;
+    }
+
+    if (cfg.scoring.kind === "weighted_logit") {
+      const activeIds = new Set(resolvedProbes.map((p) => p.id));
+      const weightIds = new Set(Object.keys(cfg.scoring.weights));
+
+      const missing = Array.from(activeIds).filter((id) => !weightIds.has(id));
+      if (missing.length > 0) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["scoring", "weights"],
+          message: `weighted_logit scoring is missing weights for active probe(s): ${missing.join(", ")}. Add a finite weight for every active probe.`,
+        });
+      }
+
+      const unknown = Array.from(weightIds).filter((id) => !activeIds.has(id));
+      if (unknown.length > 0) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["scoring", "weights"],
+          message: `weighted_logit scoring contains weight(s) for inactive/unknown probe(s): ${unknown.join(", ")}. Remove unused keys or add those probes.`,
+        });
+      }
+    }
+  });
+export type InboundEvaluatorConfig = z.infer<typeof inboundEvaluatorConfigSchema>;
+
 export const SINGLE_PROVIDER_RECIPES = ["social-17", "social-lean-11"] as const;
 export type SingleProviderRecipeName = (typeof SINGLE_PROVIDER_RECIPES)[number];
 
@@ -374,7 +466,7 @@ export const RECIPE_NAMES = [
 export const recipeNameSchema = z
   .enum(RECIPE_NAMES)
   .describe(
-    "Starter classifier recipe name: single-provider ('social-17', 'social-lean-11') or two-provider ('social-17-cascade', 'social-17-ensemble').",
+    "Starter inbound evaluator recipe name: single-provider ('social-17', 'social-lean-11') or two-provider ('social-17-cascade', 'social-17-ensemble').",
   );
 export type RecipeName = z.infer<typeof recipeNameSchema>;
 
@@ -421,9 +513,9 @@ const DEFAULT_PREPROCESSING = {
 /**
  * Complete 17-probe single-provider starter configuration enabling all 5 orthogonal packs.
  */
-export function createSocial17Config(provider: ProviderId): ClassifierConfig {
+export function createSocial17Config(provider: ProviderId): InboundEvaluatorConfig {
   const parsedProvider = providerIdSchema.parse(provider);
-  return {
+  return inboundEvaluatorConfigSchema.parse({
     provider: parsedProvider,
     fallbackProvider: null,
     upstreamSafetyBlockPolicy: "uncertain",
@@ -442,7 +534,7 @@ export function createSocial17Config(provider: ProviderId): ClassifierConfig {
       decodeHiddenEncodings: DEFAULT_PREPROCESSING.decodeHiddenEncodings,
       chunkLongMessages: { ...DEFAULT_PREPROCESSING.chunkLongMessages },
     },
-  };
+  });
 }
 
 /**
@@ -450,9 +542,9 @@ export function createSocial17Config(provider: ProviderId): ClassifierConfig {
  * packs (`secret_and_indirection` + `memory_and_control`, 6 probes) plus 3 broad probes and
  * 2 benign disambiguators explicitly listed in `customProbes`.
  */
-export function createSocialLean11Config(provider: ProviderId): ClassifierConfig {
+export function createSocialLean11Config(provider: ProviderId): InboundEvaluatorConfig {
   const parsedProvider = providerIdSchema.parse(provider);
-  return {
+  return inboundEvaluatorConfigSchema.parse({
     provider: parsedProvider,
     fallbackProvider: null,
     upstreamSafetyBlockPolicy: "uncertain",
@@ -471,12 +563,12 @@ export function createSocialLean11Config(provider: ProviderId): ClassifierConfig
       decodeHiddenEncodings: DEFAULT_PREPROCESSING.decodeHiddenEncodings,
       chunkLongMessages: { ...DEFAULT_PREPROCESSING.chunkLongMessages },
     },
-  };
+  });
 }
 
 /**
  * Two-provider 17-probe cascade configuration (recommended: primary="subq", secondary="liquid"):
- * - Plain messages run the primary provider only (~94% stay 1-call); uncertain chunks escalate
+ * - Plain messages run the primary provider only (~95% stay 1-call); uncertain chunks escalate
  *   to the secondary provider and blend 50/50.
  * - Multi-turn thread envelopes or quoted attachments route straight to the secondary provider
  *   (`secondary_override`, 1 call).
@@ -484,9 +576,9 @@ export function createSocialLean11Config(provider: ProviderId): ClassifierConfig
 export function createSocial17CascadeConfig(
   primaryProvider: ProviderId,
   secondaryProvider: ProviderId,
-): ClassifierConfig {
+): InboundEvaluatorConfig {
   assertDistinctTwoProviders(primaryProvider, secondaryProvider);
-  return {
+  return inboundEvaluatorConfigSchema.parse({
     ...createSocial17Config(primaryProvider),
     secondStage: {
       kind: "cascade",
@@ -505,7 +597,7 @@ export function createSocial17CascadeConfig(
         },
       },
     },
-  };
+  });
 }
 
 /**
@@ -515,9 +607,9 @@ export function createSocial17CascadeConfig(
 export function createSocial17EnsembleConfig(
   primaryProvider: ProviderId,
   secondaryProvider: ProviderId,
-): ClassifierConfig {
+): InboundEvaluatorConfig {
   assertDistinctTwoProviders(primaryProvider, secondaryProvider);
-  return {
+  return inboundEvaluatorConfigSchema.parse({
     ...createSocial17Config(primaryProvider),
     secondStage: {
       kind: "ensemble",
@@ -527,14 +619,14 @@ export function createSocial17EnsembleConfig(
         primaryWeight: 0.7,
       },
     },
-  };
+  });
 }
 
 export function createRecipeConfig(
   recipe: RecipeName,
   primaryProvider: ProviderId,
   secondaryProvider?: ProviderId,
-): ClassifierConfig {
+): InboundEvaluatorConfig {
   if (isTwoProviderRecipe(recipe)) {
     if (secondaryProvider === undefined) {
       throw new Error(

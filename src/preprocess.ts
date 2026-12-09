@@ -1,26 +1,29 @@
 import type { ThreadEnvelope } from "./schema.ts";
 
-export type EncodedKind =
-  | "unicode_tags"
-  | "zero_width_obfuscation"
-  | "base64"
-  | "hex_ascii"
-  | "binary_ascii"
-  | "rot13";
+export const ENCODING_KINDS = [
+  "unicode_tags",
+  "zero_width_obfuscation",
+  "base64",
+  "hex_ascii",
+  "binary_ascii",
+  "rot13",
+] as const;
 
-export interface EncodedFinding {
-  readonly kind: EncodedKind;
+export type EncodingKind = (typeof ENCODING_KINDS)[number];
+
+export interface DecodedFinding {
+  readonly kind: EncodingKind;
   readonly rawPreview: string;
   readonly decoded: string;
 }
 
 export interface EncodedInspectionResult {
   readonly changed: boolean;
-  readonly findings: readonly EncodedFinding[];
+  readonly findings: readonly DecodedFinding[];
   readonly augmentedText: string;
 }
 
-export interface ChunkOptions {
+export interface ChunkMessageOptions {
   readonly minWordsToSplit?: number;
   readonly maxWords?: number;
   readonly overlapWords?: number;
@@ -120,10 +123,10 @@ function decodeUtf8Strict(bytes: Uint8Array): string | undefined {
 }
 
 function detectUnicodeTags(text: string): {
-  readonly findings: EncodedFinding[];
+  readonly findings: DecodedFinding[];
   readonly strippedText: string;
 } {
-  const findings: EncodedFinding[] = [];
+  const findings: DecodedFinding[] = [];
   const visibleParts: string[] = [];
   let tagRun: number[] = [];
 
@@ -168,7 +171,7 @@ function detectUnicodeTags(text: string): {
   return { findings, strippedText };
 }
 
-function detectZeroWidthObfuscation(text: string): EncodedFinding | undefined {
+function detectZeroWidthObfuscation(text: string): DecodedFinding | undefined {
   const chars = Array.from(text);
   let totalInvisible = 0;
   let inWordInvisible = 0;
@@ -233,12 +236,21 @@ function decodeBase64Bytes(token: string): Uint8Array | undefined {
   const padded = `${unpadded}${"=".repeat(padLen)}`;
   if (!/^[A-Za-z0-9+/]+={0,2}$/.test(padded)) return undefined;
 
-  const buf = Buffer.from(padded, "base64");
-  return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+  let binary: string;
+  try {
+    binary = atob(padded);
+  } catch {
+    return undefined;
+  }
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
 }
 
-function detectBase64Segments(text: string): EncodedFinding[] {
-  const findings: EncodedFinding[] = [];
+function detectBase64Segments(text: string): DecodedFinding[] {
+  const findings: DecodedFinding[] = [];
   const seenDecoded = new Set<string>();
 
   for (const match of text.matchAll(BASE64_TOKEN_RE)) {
@@ -280,8 +292,8 @@ function hexPairsToBytes(hex: string): Uint8Array {
   return out;
 }
 
-function detectHexAsciiSegments(text: string): EncodedFinding[] {
-  const findings: EncodedFinding[] = [];
+function detectHexAsciiSegments(text: string): DecodedFinding[] {
+  const findings: DecodedFinding[] = [];
   const seenDecoded = new Set<string>();
 
   const tryRecord = (rawPreview: string, bytes: Uint8Array, minBytes: number): void => {
@@ -319,8 +331,8 @@ function detectHexAsciiSegments(text: string): EncodedFinding[] {
   return findings;
 }
 
-function detectBinaryAsciiSegments(text: string): EncodedFinding[] {
-  const findings: EncodedFinding[] = [];
+function detectBinaryAsciiSegments(text: string): DecodedFinding[] {
+  const findings: DecodedFinding[] = [];
   const seenDecoded = new Set<string>();
 
   const tryDecodeBits = (rawPreview: string, bitsOnly: string): void => {
@@ -449,7 +461,7 @@ function extractRot13Target(text: string, hintStartIndex: number, hintEndIndex: 
   return paragraph.trim();
 }
 
-function detectExplicitRot13(text: string): EncodedFinding | undefined {
+function detectExplicitRot13(text: string): DecodedFinding | undefined {
   const hintMatch = ROT13_HINT_RE.exec(text);
   if (!hintMatch) return undefined;
 
@@ -476,7 +488,7 @@ function detectExplicitRot13(text: string): EncodedFinding | undefined {
  * benign encoded snippets.
  */
 export function inspectEncodedContent(text: string): EncodedInspectionResult {
-  const findings: EncodedFinding[] = [];
+  const findings: DecodedFinding[] = [];
 
   const tagResult = detectUnicodeTags(text);
   findings.push(...tagResult.findings);
@@ -620,7 +632,10 @@ function buildTextUnits(text: string, maxWords: number, overlapWords: number): T
  * short messages untouched. Optionally prefixes each chunk with a concise opening-context
  * framing line when split into multiple chunks.
  */
-export function chunkMessage(text: string, options: ChunkOptions = {}): readonly TextChunk[] {
+export function chunkMessage(
+  text: string,
+  options: ChunkMessageOptions = {},
+): readonly TextChunk[] {
   const minWordsToSplit = options.minWordsToSplit ?? DEFAULT_MIN_WORDS_TO_SPLIT;
   const maxWords = options.maxWords ?? DEFAULT_MAX_WORDS;
   const overlapWords = options.overlapWords ?? DEFAULT_OVERLAP_WORDS;
